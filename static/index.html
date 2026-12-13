@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WePack Grafik</title>
+<link rel="icon" href="ikon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="ust">
+  <a class="marka" href="#/"><img src="logo.png" alt="We Pack"><span>Grafik</span></a>
+  <nav class="sekmeler">
+    <a href="#/" data-sekme="liste">İşler</a>
+    <a href="#/posta" data-sekme="posta">Gelen Kutusu <span class="rozet" id="postaRozet" hidden></span></a>
+    <a href="#/ayarlar" data-sekme="ayarlar">Ayarlar</a>
+  </nav>
+  <div class="ust-sag" id="ustDurum"></div>
+</header>
+<main id="ana"></main>
+<div id="modal" class="modal" hidden><div class="modal-kutu" id="modalKutu"></div></div>
+<div id="bildirim" class="bildirim" hidden></div>
+<div id="surec" class="surec" hidden><div class="donen"></div><span></span></div>
+<div id="birakKatman" class="birak-katman" hidden><div><b>Dosyaları bırakın</b><span id="birakAciklama"></span></div></div>
+<script src="app.js"></script>
+</body>
+</html>

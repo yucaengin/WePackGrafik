@@ -1,0 +1,9 @@
+# Çalışma verisi: müşteri işleri, grafik.db (API anahtarları, posta ayarları)
+veri/
+# Python
+.venv/
+__pycache__/
+*.pyc
+# Mac uygulaması derleme çıktısı
+mac/build/
+.DS_Store
