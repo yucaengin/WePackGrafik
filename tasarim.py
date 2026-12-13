@@ -76,7 +76,11 @@ def karton_olcusu(yazi):
     if len(sayilar) < 2 or min(sayilar[:2]) <= 0:
         return None
     a, b = sayilar[0], sayilar[1]
-    if max(a, b) <= 200:  # cm yazılmış
+    birim = re.search(r"(?<![a-zçğıöşü])(mm|cm)(?![a-zçğıöşü])", (yazi or "").lower())
+    if birim:  # birim açıkça yazılmışsa o kullanılır
+        if birim.group(1) == "cm":
+            a, b = a * 10, b * 10
+    elif max(a, b) <= 200:  # birim yok: küçük sayılar cm sayılır
         a, b = a * 10, b * 10
     return (min(a, b), max(a, b))
 

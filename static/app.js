@@ -183,16 +183,31 @@ async function isEkrani(id, sessiz = false) {
   tuvalBagla();
   claudeBagla(i);
   ciktilarBagla();
+  // Onay, müşteriye gönderilen PDF'in kendi numarasına bağlanır (o PDF'in grafik sürümü de onunla gelir)
+  const onayla = async (c) => {
+    await jpost("isler/" + id, { durum: "onaylandi", onaylanan_onay: c ? c.onay_no : null, onaylanan_surum: c ? c.surum_no : D.secili }, "PUT");
+    modalKapat();
+    bildir(c ? `ONAY ${String(c.onay_no).padStart(3, "0")} onaylandı` : DURUMLAR.onaylandi);
+    isEkrani(id);
+  };
   $$("[data-durum]").forEach((b) => b.addEventListener("click", async () => {
     const d = { durum: b.dataset.durum };
     if (d.durum === "onaylandi") {
-      const son = veri.ciktilar[veri.ciktilar.length - 1];
-      d.onaylanan_surum = son ? son.surum_no : D.secili;
+      const c = veri.ciktilar;
+      if (c.length === 1) return onayla(c[0]);
+      if (c.length > 1) {
+        modal(`<h3>Müşteri hangi onay PDF'ini onayladı?</h3><div class="dugmeler" style="flex-direction:column;align-items:stretch">
+          ${c.slice().reverse().map((x) => `<button class="dugme" data-onay-sec="${x.onay_no}">ONAY ${String(x.onay_no).padStart(3, "0")} · v${x.surum_no} · ${esc(x.olusturma.slice(0, 16))}${x.baski_pdf ? "" : " · yalnız onay"}</button>`).join("")}</div>`);
+        $$("[data-onay-sec]").forEach((m) => m.addEventListener("click", () => onayla(c.find((x) => x.onay_no === +m.dataset.onaySec))));
+        return;
+      }
+      return onayla(null);
     }
     await jpost("isler/" + id, d, "PUT");
     bildir(DURUMLAR[d.durum]);
     isEkrani(id);
   }));
+  $$("[data-onayla]").forEach((b) => b.addEventListener("click", () => onayla(veri.ciktilar.find((x) => x.onay_no === +b.dataset.onayla))));
   $("#isSil").addEventListener("click", async () => {
     if (!confirm("Bu iş, sürümleri ve malzemeleri uygulamadan silinsin mi? (Müşteri klasörüne kaydedilmiş PDF/AI dosyaları silinmez.)")) return;
     await api("isler/" + id, { method: "DELETE" });
@@ -573,7 +588,8 @@ function claudeIc() {
       <button class="dugme ${D.is.is.kapsam === "hazir" ? "ana" : "kucuk"}" id="hazirYukle" title="Müşterinin baskıya hazır dosyası (PDF/AI/EPS): Claude'suz yeni sürüm olur, We Pack formatına getirilir">Hazır tasarım yükle</button>
       ${ilk ? `<button class="dugme ana" id="tasarla">Tasarla</button>` : `<button class="dugme ana" id="revize">Revize et (v${D.secili})</button><button class="dugme kucuk" id="sifirdan">Sıfırdan yeni</button>`}
     </div></div>
-    ${s ? `<div class="dugmeler" style="margin-top:10px">${s.bicaksiz ? "" : `<button class="dugme marka-d" id="ciktiAl">Baskı dosyası + Onay PDF'i oluştur (v${s.no})</button>`}<button class="dugme ${s.bicaksiz ? "marka-d" : ""}" id="yalnizOnay" title="Grafik başka yerde hazır: yalnız We Pack onay formu çıkar; baskı dosyası, künye ve makas eklenmez">Yalnız onay PDF'i (v${s.no})</button><span class="maliyet">Illustrator'da hazırlanır, müşteri klasörüne kaydedilir.</span></div>` : ""}
+    ${s && s.eski_bicak ? `<p class="ipucu" style="margin-top:10px"><span class="etiket revize">Eski bıçak</span> v${s.no} işin önceki bıçak izine göre hazırlandı; bıçak sonradan değişti. Bu sürümden çıktı alınmaz: Claude'dan yeni bıçağa uyarlamasını isteyin.</p>`
+      : s ? `<div class="dugmeler" style="margin-top:10px">${s.bicaksiz ? "" : `<button class="dugme marka-d" id="ciktiAl">Baskı dosyası + Onay PDF'i oluştur (v${s.no})</button>`}<button class="dugme ${s.bicaksiz ? "marka-d" : ""}" id="yalnizOnay" title="Grafik başka yerde hazır: yalnız We Pack onay formu çıkar; baskı dosyası, künye ve makas eklenmez">Yalnız onay PDF'i (v${s.no})</button><span class="maliyet">Illustrator'da hazırlanır, müşteri klasörüne kaydedilir.</span></div>` : ""}
     <div id="claudeIlerleme"></div>`;
 }
 function claudeYenile() { $("#claude").innerHTML = claudeIc(); claudeBagla(D.is.is); }
@@ -655,11 +671,11 @@ function ciktilarHTML(c, i) {
   return `<div class="kart"><h3>Onay ve baskı dosyaları</h3>
     ${c.length ? c.slice().reverse().map((x) => `<div class="cikti" data-id="${x.id}">
       <div class="baslik"><span>ONAY ${String(x.onay_no).padStart(3, "0")}${x.baski_pdf ? "" : ` <span class="maliyet">· yalnız onay</span>`}</span><span class="maliyet">v${x.surum_no} · ${esc(x.olusturma.slice(0, 16))}</span></div>
-      ${i.onaylanan_surum === x.surum_no && i.durum === "onaylandi" ? `<span class="etiket onaylandi">Onaylanan</span>` : ""}
+      ${i.durum === "onaylandi" && (i.onaylanan_onay != null ? i.onaylanan_onay === x.onay_no : i.onaylanan_surum === x.surum_no) ? `<span class="etiket onaylandi">Onaylanan</span>` : ""}
       <img src="/api/isler/${i.id}/cikti/${x.id}/onay" data-buyut="1" loading="lazy">
       ${x.uyarilar.length ? `<ul class="uyarilar">${x.uyarilar.map((u) => `<li>${esc(u)}</li>`).join("")}</ul>` : ""}
       <div class="dugmeler"><button class="dugme kucuk" data-ac="${esc(x.onay_pdf)}">Onay PDF</button>${x.baski_pdf ? `<button class="dugme kucuk" data-ac="${esc(x.baski_pdf)}">Baskı PDF</button>` : ""}
-      ${x.ai ? `<button class="dugme kucuk" data-ill="${esc(x.ai)}">Illustrator'da aç</button>` : ""}<button class="dugme kucuk" data-finder="${esc(x.onay_pdf)}">Finder</button></div></div>`).join("")
+      ${x.ai ? `<button class="dugme kucuk" data-ill="${esc(x.ai)}">Illustrator'da aç</button>` : ""}<button class="dugme kucuk" data-finder="${esc(x.onay_pdf)}">Finder</button>${i.durum === "onaylandi" && i.onaylanan_onay === x.onay_no ? "" : `<button class="dugme kucuk" data-onayla="${x.onay_no}" title="Müşteri bu PDF'i onayladı">✓ Bu onaylandı</button>`}</div></div>`).join("")
       : `<p class="ipucu">Tasarım beğenilince “Baskı dosyası + Onay PDF'i oluştur”a basın. Onay PDF'ini WhatsApp ya da e-postayla gönderin; müşteri onaylayınca üstteki “Onaylandı”ya basın.</p>`}
   </div>`;
 }

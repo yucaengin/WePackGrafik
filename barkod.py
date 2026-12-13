@@ -234,6 +234,21 @@ def yer_bilgisi(svg):
         return None
 
 
+def engel(svg, numara):
+    """Barkod numarası girilmiş işte baskı dosyasını durduracak sorun. Döner: None ya da (tür, mesaj);
+    tür "hatali" (kontrol rakamı/uzunluk) ya da "yer_yok" (tasarımda barkod yeri yok, barkod hiç basılmazdı)."""
+    if not str(numara or "").strip():
+        return None
+    try:
+        coz(numara)
+    except BarkodHatasi as e:
+        return "hatali", f"{e} Barkod düzeltilmeden (Bilgiler › Barkod) baskı dosyası alınmaz."
+    if not YER_RE.search(svg) and not URETILMIS_RE.search(svg):
+        return "yer_yok", ("Barkod numarası girili ama tasarımda barkod yeri yok; barkod basılmazdı. "
+                           "Claude'dan barkod yeri ayırmasını isteyin ya da barkodu Bilgiler'den kaldırın.")
+    return None
+
+
 def uygula(svg, numara, renkler, flekso):
     """Barkod yerini (rect id="barkod-yeri") gerçek barkodla değiştirir.
     Döner: (svg, renkler, uyarılar, barkod {tür, x, y, w, h, transform} ya da None).
@@ -241,7 +256,8 @@ def uygula(svg, numara, renkler, flekso):
     uyarilar = []
     yer = yer_bilgisi(svg)
     if not yer:
-        return svg, renkler, uyarilar, None
+        sorun = engel(svg, numara)
+        return svg, renkler, ([sorun[1]] if sorun else uyarilar), None
     renkler = list(renkler)
     renk, ek, u = renk_sec(renkler, flekso)
     if ek:

@@ -182,6 +182,10 @@ def kur():
             db.execute("ALTER TABLE isler ADD COLUMN barkod TEXT NOT NULL DEFAULT ''")
         if "paneller" not in {r[1] for r in db.execute("PRAGMA table_info(surumler)")}:
             db.execute("ALTER TABLE surumler ADD COLUMN paneller TEXT")
+        if "bicak_ref" not in {r[1] for r in db.execute("PRAGMA table_info(surumler)")}:
+            db.execute("ALTER TABLE surumler ADD COLUMN bicak_ref TEXT")
+        if "onaylanan_onay" not in {r[1] for r in db.execute("PRAGMA table_info(isler)")}:
+            db.execute("ALTER TABLE isler ADD COLUMN onaylanan_onay INTEGER")
         # eski serbest yazılmış dalga cinslerini liste değerine çevir ("E Dalga" → "E")
         for rid, od in db.execute("SELECT id, ondule FROM isler WHERE ondule != ''").fetchall():
             yeni = tasarim.dalga_norm(od)
@@ -268,6 +272,7 @@ def surum_getir(is_id, no):
         d[k] = json.loads(d[k] or "[]")
     d["paneller"] = json.loads(d["paneller"]) if d.get("paneller") else None
     d["kullanim"] = json.loads(d["kullanim"]) if d["kullanim"] else None
+    d["bicak_ref"] = json.loads(d["bicak_ref"]) if d.get("bicak_ref") else None
     return d
 
 
@@ -281,11 +286,56 @@ def geo_getir(is_):
     return geo
 
 
+def bicak_ref(is_):
+    """İşin şu anki bıçağının kimliği: {yukleme, roller}. Her grafik sürümü oluşturulduğu bıçağa bununla bağlanır.
+    Bıçağın ham verisi bicak/arsiv/<yukleme>.json'da saklanır (bıçak değişse de eski sürüm kendi bıçağıyla çizilir).
+    Bu düzenden önce yüklenmiş bıçağa ilk kullanımda kimlik verilir."""
+    b = is_.get("bicak")
+    if not b or not b.get("roller"):
+        return None
+    if not b.get("yukleme"):
+        b["yukleme"] = int(b.get("zaman") or time.time()) * 1000
+        with baglan() as db:
+            db.execute("UPDATE isler SET bicak=? WHERE id=?", (json.dumps(b, ensure_ascii=False), is_["id"]))
+    arsiv = is_klasoru(is_["id"], "bicak", "arsiv", f"{b['yukleme']}.json")
+    if not os.path.exists(arsiv):
+        shutil.copyfile(is_klasoru(is_["id"], "bicak", "ham.json"), arsiv)
+    return {"yukleme": b["yukleme"], "roller": dict(b["roller"])}
+
+
+def bicak_ref_json(is_):
+    try:
+        r = bicak_ref(is_)
+    except OSError:
+        r = None
+    return json.dumps(r) if r else None
+
+
+def surum_bicak_eski(is_, surum):
+    """Sürüm, işin şu anki bıçağından başka bir bıçağa (ya da başka renk rollerine) göre mi hazırlandı?"""
+    ref = (surum or {}).get("bicak_ref")
+    b = is_.get("bicak") or {}
+    if not ref or not b.get("roller"):
+        return False
+    return ref.get("yukleme") != b.get("yukleme") or ref.get("roller") != b.get("roller")
+
+
 def surum_geo(is_, surum, varliklar):
-    """Sürümün çizileceği alan: bıçaksız yüklenen hazır tasarımda tasarımın kendi kutusu, yoksa işin bıçağı."""
+    """Sürümün çizileceği alan: bıçaksız yüklenen hazır tasarımda tasarımın kendi kutusu; sürüm başka bir bıçağa
+    göre hazırlandıysa o bıçak (geo["eski_bicak"] = True); yoksa işin bıçağı."""
     hv = hazir_bul(surum, varliklar) if surum else None
     if hv and hv["bilgi"]["hazir"].get("mod") == "bicaksiz":
         return tasarim.bos_geo(*hv["bilgi"]["hazir"]["bicak_mm"])
+    if surum and surum_bicak_eski(is_, surum):
+        ref = surum["bicak_ref"]
+        yol = is_klasoru(is_["id"], "bicak", "arsiv", f"{ref['yukleme']}.json")
+        if not os.path.exists(yol):
+            raise Hata(409, f"v{surum.get('no', '')} için kullanılan eski bıçak izi bulunamadı.")
+        with open(yol, encoding="utf-8") as f:
+            geo = bicak.isle(json.load(f), ref["roller"])
+        geo.update(tasarim.tasma_ayari(is_))
+        geo["eski_bicak"] = True
+        return geo
     return geo_getir(is_)
 
 
@@ -367,23 +417,41 @@ def gorev_baslat(ad, fn, *args):
 # ---------------------------------------------------------------- bıçak izi
 
 def bicak_isle(is_id, kaynak_yol, dosya_adi, ilerleme, uz=None):
+    """Yeni bıçak izi önce geçici klasörde işlenir; Illustrator okuyup kesim çizgisi bulunursa eskisinin yerine geçer.
+    Hata olursa işin mevcut bıçağı ve önizlemesi olduğu gibi kalır."""
     hedef_k = is_klasoru(is_id, "bicak")
+    yeni_k = is_klasoru(is_id, "bicak_yeni")
+    shutil.rmtree(yeni_k, ignore_errors=True)
+    os.makedirs(yeni_k)
+    try:
+        uz = uz or os.path.splitext(dosya_adi)[1].lower()
+        hedef = os.path.join(yeni_k, "kaynak" + uz)
+        shutil.copyfile(kaynak_yol, hedef)
+        ilerleme("Illustrator bıçak izini okuyor…")
+        ham = illustrator.calistir("bicak_al.jsx", {"src": hedef, "png": os.path.join(yeni_k, "orijinal.png")})
+        if not ham or not ham.get("yollar"):
+            raise Hata(400, "Bıçak izinde çizgi bulunamadı; işin mevcut bıçağı korundu.")
+        with open(os.path.join(yeni_k, "ham.json"), "w", encoding="utf-8") as f:
+            json.dump(ham, f)
+        gruplar = bicak.renk_gruplari(ham["yollar"])
+        roller = {g["anahtar"]: g["rol"] for g in gruplar}
+        kod, ad = bicak.kod_ve_ad(nfc(dosya_adi), ham.get("yazilar"))
+        bilgi = {"dosya_adi": nfc(dosya_adi), "gruplar": gruplar, "roller": roller, "yazilar": ham.get("yazilar", [])[:20]}
+        bilgi.update(bicak_yenile(is_id, ham, roller, klasor=yeni_k))
+    except BaseException:
+        shutil.rmtree(yeni_k, ignore_errors=True)
+        raise
+    # başarılı: eski bıçak dosyaları yenileriyle değişir (arsiv/ kalır), yeni bıçağın ham verisi arşive de girer
+    bilgi["yukleme"] = int(time.time() * 1000)
+    os.makedirs(os.path.join(hedef_k, "arsiv"), exist_ok=True)
+    shutil.copyfile(os.path.join(yeni_k, "ham.json"), os.path.join(hedef_k, "arsiv", f"{bilgi['yukleme']}.json"))
     for f in os.listdir(hedef_k):
-        os.remove(os.path.join(hedef_k, f))
-    uz = uz or os.path.splitext(dosya_adi)[1].lower()
-    hedef = os.path.join(hedef_k, "kaynak" + uz)
-    shutil.copyfile(kaynak_yol, hedef)
-    ilerleme("Illustrator bıçak izini okuyor…")
-    ham = illustrator.calistir("bicak_al.jsx", {"src": hedef, "png": os.path.join(hedef_k, "orijinal.png")})
-    with open(os.path.join(hedef_k, "ham.json"), "w", encoding="utf-8") as f:
-        json.dump(ham, f)
-    gruplar = bicak.renk_gruplari(ham["yollar"])
-    roller = {g["anahtar"]: g["rol"] for g in gruplar}
-    kod, ad = bicak.kod_ve_ad(nfc(dosya_adi), ham.get("yazilar"))
-    bilgi = {"dosya_adi": nfc(dosya_adi), "gruplar": gruplar, "roller": roller, "yazilar": ham.get("yazilar", [])[:20]}
-    bilgi.update(bicak_yenile(is_id, ham, roller))
+        if os.path.isfile(os.path.join(hedef_k, f)):
+            os.remove(os.path.join(hedef_k, f))
+    for f in os.listdir(yeni_k):
+        os.replace(os.path.join(yeni_k, f), os.path.join(hedef_k, f))
+    shutil.rmtree(yeni_k, ignore_errors=True)
     with baglan() as db:
-        is_ = db.execute("SELECT bicak_kodu, urun FROM isler WHERE id=?", (is_id,)).fetchone()
         db.execute(
             "UPDATE isler SET bicak=?, bicak_kodu=CASE WHEN bicak_kodu='' THEN ? ELSE bicak_kodu END, "
             "urun=CASE WHEN urun='' THEN ? ELSE urun END, guncelleme=? WHERE id=?",
@@ -392,9 +460,9 @@ def bicak_isle(is_id, kaynak_yol, dosya_adi, ilerleme, uz=None):
     return bilgi
 
 
-def bicak_yenile(is_id, ham, roller):
+def bicak_yenile(is_id, ham, roller, klasor=None):
     geo = bicak.isle(ham, roller)
-    bicak.png_ciz(geo, is_klasoru(is_id, "bicak", "izgara.png"))
+    bicak.png_ciz(geo, os.path.join(klasor, "izgara.png") if klasor else is_klasoru(is_id, "bicak", "izgara.png"))
     return {"genislik": geo["genislik"], "yukseklik": geo["yukseklik"], "zaman": int(time.time())}
 
 
@@ -721,10 +789,10 @@ def tasarla(is_id, istek, temel_no, ilerleme):
     with baglan() as db:
         no = (db.execute("SELECT COALESCE(MAX(no),0) FROM surumler WHERE is_id=?", (is_id,)).fetchone()[0]) + 1
         db.execute(
-            "INSERT INTO surumler(is_id, no, istek, temel_no, svg, renkler, tekrar, aciklama, uyarilar, kullanim, paneller, olusturma) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO surumler(is_id, no, istek, temel_no, svg, renkler, tekrar, aciklama, uyarilar, kullanim, paneller, bicak_ref, olusturma) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (is_id, no, istek or "", temel_no, sonuc["svg"], json.dumps(renkler, ensure_ascii=False), json.dumps(sonuc.get("tekrar", [])),
              sonuc.get("aciklama", ""), json.dumps(uyarilar, ensure_ascii=False), json.dumps(kullanim),
-             json.dumps(sonuc.get("paneller") or [], ensure_ascii=False), simdi()),
+             json.dumps(sonuc.get("paneller") or [], ensure_ascii=False), bicak_ref_json(is_), simdi()),
         )
         db.execute("UPDATE isler SET guncelleme=?, durum=CASE WHEN durum='onaylandi' THEN durum ELSE durum END WHERE id=?", (simdi(), is_id))
     ilerleme("Illustrator önizlemesi hazırlanıyor…")
@@ -838,12 +906,12 @@ def _hazir_isle(is_id, vid, kaynak_yol, dosya_adi, uz, ilerleme):
     with baglan() as db:
         no = (db.execute("SELECT COALESCE(MAX(no),0) FROM surumler WHERE is_id=?", (is_id,)).fetchone()[0]) + 1
         db.execute(
-            "INSERT INTO surumler(is_id, no, istek, temel_no, svg, renkler, tekrar, aciklama, uyarilar, olusturma) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO surumler(is_id, no, istek, temel_no, svg, renkler, tekrar, aciklama, uyarilar, bicak_ref, olusturma) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (is_id, no, "Hazır tasarım: " + dosya_adi, None, svg, json.dumps(renkler, ensure_ascii=False), "[]",
              f"Müşterinin hazır tasarımı ({dosya_adi}) olduğu gibi kullanıldı; Claude çalışmadı. "
              + ("Bıçak yok: yalnız onay PDF'i alınabilir." if geo.get("bicaksiz") else
                 "Baskı dosyasında asıl dosya konur, We Pack künyesi ve makas payı eklenir; yalnız onay PDF'i de alınabilir."),
-             json.dumps(uyarilar, ensure_ascii=False), simdi()))
+             json.dumps(uyarilar, ensure_ascii=False), None if geo.get("bicaksiz") else bicak_ref_json(is_getir(is_id)), simdi()))
         db.execute("UPDATE isler SET guncelleme=? WHERE id=?", (simdi(), is_id))
     ilerleme("Illustrator önizlemesi ve taşma kontrolü…")
     surum_render(is_id, no, geo, varliklar_getir(is_id), {"svg": svg, "tekrar": []})
@@ -864,15 +932,16 @@ def svg_kaydet(is_id, no, svg_metni, renkler):
     is_ = is_getir(is_id)
     temel = surum_getir(is_id, no)
     yeni = {"svg": svg_metni, "renkler": renkler if renkler is not None else temel["renkler"], "tekrar": temel["tekrar"],
-            "paneller": temel.get("paneller")}
+            "paneller": temel.get("paneller"), "bicak_ref": temel.get("bicak_ref")}
     r, u = tasarim.renkleri_tamamla(yeni, [])
     with baglan() as db:
         yeni_no = (db.execute("SELECT COALESCE(MAX(no),0) FROM surumler WHERE is_id=?", (is_id,)).fetchone()[0]) + 1
         db.execute(
-            "INSERT INTO surumler(is_id, no, istek, temel_no, svg, renkler, tekrar, aciklama, uyarilar, paneller, olusturma) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO surumler(is_id, no, istek, temel_no, svg, renkler, tekrar, aciklama, uyarilar, paneller, bicak_ref, olusturma) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (is_id, yeni_no, "Elle düzenleme", no, svg_metni, json.dumps(r, ensure_ascii=False), json.dumps(temel["tekrar"]),
              "Sürüm " + str(no) + " elle düzenlendi.", json.dumps(u, ensure_ascii=False),
-             json.dumps(temel.get("paneller") or [], ensure_ascii=False), simdi()),
+             json.dumps(temel.get("paneller") or [], ensure_ascii=False),
+             json.dumps(temel["bicak_ref"]) if temel.get("bicak_ref") else bicak_ref_json(is_), simdi()),
         )
     yeni["renkler"] = r
     v_ = varliklar_getir(is_id)
@@ -933,19 +1002,8 @@ def eski_ciktilari_temizle(is_id, onay_no, klasor, taban, yalniz_onay=False):
         if hepsi:
             with baglan() as db:
                 db.execute("DELETE FROM ciktilar WHERE id=?", (c["id"],))
-    # kayda geçmemiş eski sürümler (ör. yarıda kalmış bir çıktı): aynı adla "… vN" dosyaları
-    oruntu = re.compile(re.escape(taban) + r" v(\d+)( BASKI\.pdf| ONAY\.pdf|\.ai)$")
-    try:
-        for f in os.listdir(klasor):
-            m = oruntu.match(unicodedata.normalize("NFC", f))
-            if m and int(m.group(1)) != onay_no and int(m.group(1)) not in korunan and not (
-                    yalniz_onay and os.path.exists(os.path.join(klasor, f"{taban} v{m.group(1)}.ai"))):
-                if copa_tasi(os.path.join(klasor, f)):
-                    tasinan.add(int(m.group(1)))
-                else:
-                    kalan.append(f)
-    except OSError:
-        pass
+    # Dosya adına göre süpürme yapılmaz: aynı müşteride aynı ürün adı + bıçak kodlu başka bir işin dosyaları da
+    # "… vN" adını taşıyabilir. Yalnız bu işe kayıtlı dosyalar taşınır; yarıda kalan çıktı cikti_al'da kendi dosyalarını temizler.
     return sorted(tasinan), kalan
 
 
@@ -998,6 +1056,24 @@ def ek_islemler(is_, geo, surum, tasarim_metni, bk, uyarilar, hazir=False):
     return islemler, laksiz
 
 
+def _illustrator_cikti(is_id, bicaksiz, yalniz_onay, roller, geo, tasarim_bos, tasarim_svg, surum, hazir_p, kunye, olcu,
+                       makas, baski_kunye, kunye_yer, fotolu, islemler, laksiz, tek, yollar):
+    return illustrator.calistir("baski_hazirla.jsx", {
+        "src": None if bicaksiz else os.path.join(is_klasoru(is_id, "bicak"), next(f for f in os.listdir(is_klasoru(is_id, "bicak")) if f.startswith("kaynak"))),
+        "yalniz_onay": yalniz_onay, "bicaksiz_pt": [geo["sinir_pt"][2], geo["sinir_pt"][1]] if bicaksiz else None,
+        "kesim": [k for k, v in roller.items() if v == "kesim"],
+        "pilyaj": [k for k, v in roller.items() if v == "pilyaj"],
+        "sinir": geo["sinir_pt"], "tasma_mm": geo["pay"], "tasma_pt": geo["tasma_pt"],
+        "tasarim_svg": None if tasarim_bos else tasarim_svg, "renkler": surum["renkler"], "hazir": hazir_p,
+        "kunye_svg": kunye, "olcu_svg": olcu, "olcu_pay_mm": tasarim.OLCU_PAY, "ozgun_olcu": False, "teknik_bosluk_mm": 20,
+        "makas": {"metin": makas["metin"], "kenar": makas["kenar"]} if makas and makas["durum"] == "tamam" else None,
+        "baski_kunye_svg": baski_kunye, "kunye_yer": kunye_yer, "kunye_renk": tasarim.kunye_renk(surum["renkler"], fotolu),
+        "islemler": islemler, "laksiz": laksiz,
+        "tek": {"kutu": tek["kutu"], "poligonlar": tek["poligonlar"]} if tek else None,
+        **yollar,
+    }, zaman_asimi=3600)
+
+
 def cikti_al(is_id, no, musteri_notu, ilerleme, yalniz_onay=False):
     """yalniz_onay (Engin 11.12.2026): grafik başka yerde hazırlanmış; yalnız We Pack onay formu üretilir.
     .ai / BASKI yazılmaz, künye ve makas eklenmez, karton/makas payı çıktıyı durdurmaz."""
@@ -1007,6 +1083,10 @@ def cikti_al(is_id, no, musteri_notu, ilerleme, yalniz_onay=False):
     varliklar = varliklar_getir(is_id)
     surum = surum_getir(is_id, no)
     geo = surum_geo(is_, surum, varliklar)
+    if geo.get("eski_bicak"):
+        raise Hata(409, f"v{no} işin önceki bıçak izine göre hazırlandı; bıçak (ya da renk rolleri) sonradan değişti. "
+                        "Yazı ve logolar yeni bıçakta yanlış panele denk gelebileceği için bu sürümden çıktı alınmaz. "
+                        "Claude'dan bu sürümü yeni bıçağa uyarlamasını isteyin ya da hazır tasarımı yeniden yükleyin.")
     bicaksiz = bool(geo.get("bicaksiz"))
     if bicaksiz and not yalniz_onay:
         raise Hata(400, "Bu sürüm bıçaksız yüklendi; yalnız onay PDF'i alınabilir. Baskı dosyası için önce bıçak izini ekleyip "
@@ -1039,6 +1119,13 @@ def cikti_al(is_id, no, musteri_notu, ilerleme, yalniz_onay=False):
     yollar.setdefault("baski_pdf", None)
     hazir_v, hazir_p, ek_uyari = hazir_bul(surum, varliklar), None, []
     flekso = is_["baski_turu"] == "flekso"
+    if hazir_v:
+        if str(is_.get("barkod") or "").strip():
+            ek_uyari.append("Barkod numarası girili; hazır tasarımda barkod sistemce çizilmez. Dosyadaki barkodun numarasını kontrol edin.")
+    else:
+        sorun = barkod.engel(surum["svg"], is_.get("barkod"))
+        if sorun and not yalniz_onay:
+            raise Hata(400, sorun[1])
     surum["svg"], surum["renkler"], b_uyari, bk = barkod.uygula(surum["svg"], is_.get("barkod"), surum["renkler"], flekso)
     ek_uyari += [u for u in b_uyari if not u.startswith(("Barkod EAN-", "Barkod ITF-"))]
     if hazir_v:
@@ -1106,20 +1193,20 @@ def cikti_al(is_id, no, musteri_notu, ilerleme, yalniz_onay=False):
         elif kunye_yer["olcek"] < 1:
             ek_uyari.append(f"Künye firede tam boyda yer bulamadı; %{round(kunye_yer['olcek'] * 100)} küçültülerek kondu.")
     ilerleme("Illustrator onay PDF'ini hazırlıyor…" if yalniz_onay else "Illustrator baskı dosyasını ve onay PDF'ini hazırlıyor…")
-    r = illustrator.calistir("baski_hazirla.jsx", {
-        "src": None if bicaksiz else os.path.join(is_klasoru(is_id, "bicak"), next(f for f in os.listdir(is_klasoru(is_id, "bicak")) if f.startswith("kaynak"))),
-        "yalniz_onay": yalniz_onay, "bicaksiz_pt": [geo["sinir_pt"][2], geo["sinir_pt"][1]] if bicaksiz else None,
-        "kesim": [k for k, v in roller.items() if v == "kesim"],
-        "pilyaj": [k for k, v in roller.items() if v == "pilyaj"],
-        "sinir": geo["sinir_pt"], "tasma_mm": geo["pay"], "tasma_pt": geo["tasma_pt"],
-        "tasarim_svg": None if tasarim_bos else tasarim_svg, "renkler": surum["renkler"], "hazir": hazir_p,
-        "kunye_svg": kunye, "olcu_svg": olcu, "olcu_pay_mm": tasarim.OLCU_PAY, "ozgun_olcu": False, "teknik_bosluk_mm": 20,
-        "makas": {"metin": makas["metin"], "kenar": makas["kenar"]} if makas and makas["durum"] == "tamam" else None,
-        "baski_kunye_svg": baski_kunye, "kunye_yer": kunye_yer, "kunye_renk": tasarim.kunye_renk(surum["renkler"], fotolu),
-        "islemler": islemler, "laksiz": laksiz,
-        "tek": {"kutu": tek["kutu"], "poligonlar": tek["poligonlar"]} if tek else None,
-        **yollar,
-    }, zaman_asimi=3600)
+    try:
+        r = _illustrator_cikti(is_id, bicaksiz, yalniz_onay, roller, geo, tasarim_bos, tasarim_svg, surum, hazir_p, kunye, olcu,
+                               makas, baski_kunye, kunye_yer, fotolu, islemler, laksiz, tek, yollar)
+    except BaseException:
+        # yarıda kalan çıktı: bu çalıştırmanın yazdığı dosyalar (adları önceden boş olduğu doğrulandı) temizlenir
+        for k_ in ("ai", "baski_pdf", "onay_pdf"):
+            if yollar.get(k_) and os.path.exists(yollar[k_]):
+                copa_tasi(yollar[k_])
+        for k_ in ("onay_png", "baski_png"):
+            try:
+                os.remove(yollar.get(k_) or "")
+            except OSError:
+                pass
+        raise
     print(f"çıktı süreleri (sn), iş {is_id} v{onay_no}:", r.get("sureler"), flush=True)
     r["uyarilar"] = ek_uyari + r.get("uyarilar", [])
     if makas and makas["durum"] == "tamam":
@@ -1573,12 +1660,14 @@ class Isleyici(BaseHTTPRequestHandler):
                 if Y == "GET":
                     is_ = is_getir(iid)
                     with baglan() as db:
-                        s = [dict(r) for r in db.execute("SELECT no, istek, temel_no, aciklama, uyarilar, kullanim, olusturma, svg FROM surumler WHERE is_id=? ORDER BY no", (iid,))]
+                        s = [dict(r) for r in db.execute("SELECT no, istek, temel_no, aciklama, uyarilar, kullanim, olusturma, svg, bicak_ref FROM surumler WHERE is_id=? ORDER BY no", (iid,))]
                         c = [dict(r) for r in db.execute("SELECT * FROM ciktilar WHERE is_id=? ORDER BY onay_no", (iid,))]
                     v_hepsi = varliklar_getir(iid)
                     for x in s:
                         hv_ = hazir_bul({"svg": x.pop("svg") or ""}, v_hepsi)
                         x["bicaksiz"] = bool(hv_ and hv_["bilgi"]["hazir"].get("mod") == "bicaksiz")
+                        br_ = x.pop("bicak_ref", None)
+                        x["eski_bicak"] = (not x["bicaksiz"]) and surum_bicak_eski(is_, {"bicak_ref": json.loads(br_) if br_ else None})
                         x["uyarilar"] = json.loads(x["uyarilar"] or "[]")
                         x["tasma_haritasi"] = os.path.exists(os.path.join(ISLER, str(iid), "surumler", f"{x['no']}_tasma.png"))
                         x["illustrator_png"] = os.path.exists(os.path.join(ISLER, str(iid), "surumler", f"{x['no']}.png"))
@@ -1592,7 +1681,7 @@ class Isleyici(BaseHTTPRequestHandler):
                 if Y == "PUT":
                     d = standartla(self._jgovde())
                     alanlar = ["musteri", "bolge", "urun", "bicak_kodu", "ebat", "baski_turu", "renk_sayisi", "renk_notu",
-                               "malzeme", "ondule", "ondule_kalite", "levha_kalitesi", "adet", "birlestirme", "laminasyon", "kapsam", "aciklama", "durum", "onaylanan_surum", "sivama",
+                               "malzeme", "ondule", "ondule_kalite", "levha_kalitesi", "adet", "birlestirme", "laminasyon", "kapsam", "aciklama", "durum", "onaylanan_surum", "onaylanan_onay", "sivama",
                                "karton_ebadi", "makas_elle", "barkod"]
                     if "makas_elle" in d:
                         try:
